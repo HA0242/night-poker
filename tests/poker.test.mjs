@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import {
   applyAction,
+  checkAway,
   createRoom,
   extendTime,
   joinPlayer,
@@ -231,4 +232,65 @@ test("筹码不够交盲时直接发完公共牌，多交的盲注退回", () =>
   const state = roomWithStacks(1000, 7);
   assert.equal(state.phase, "preflop");
   assert.equal(publicState(state, "token-a").toCall, 2);
+});
+
+test("离线满 60 秒站起并结束游戏，底池归在线的一方", () => {
+  const state = activeRoom();
+  const now = Date.now();
+  state.players[0].lastSeen = now - 59_000;
+  assert.equal(checkAway(state, [false, true], [true, true], now), false);
+  assert.equal(checkAway(state, [false, true], [true, true], now + 1000), true);
+  assert.deepEqual(state.ended, { seat: 0 });
+  assert.equal(state.phase, "showdown");
+  assert.equal(state.result.winner, 1);
+  assert.deepEqual(state.players.map((player) => player.stack), [995, 1005]);
+  assert.equal(state.deadline, null);
+  assert.equal(tickRoom(state, [true, true], now + 100_000), false);
+  assert.throws(() => applyAction(state, 1, "next"), /已经结束/);
+  assert.throws(() => rebuy(state, 1, 500), /已经结束/);
+  assert.throws(() => setTurnSeconds(state, 1, 15), /已经结束/);
+  assert.equal(checkAway(state, [false, false], [true, true], now + 200_000), false);
+});
+
+test("离线一方多下的、对方没跟的筹码先退回", () => {
+  const state = activeRoom();
+  applyAction(state, 0, "raise", 1000);
+  state.players[0].lastSeen = 0;
+  checkAway(state, [false, true], [true, true]);
+  assert.deepEqual(state.players.map((player) => player.stack), [990, 1010]);
+});
+
+test("两人都离线时本局作废，筹码退回且不亮底牌", () => {
+  const state = activeRoom();
+  applyAction(state, 0, "raise", 200);
+  for (const player of state.players) player.lastSeen = 0;
+  assert.equal(checkAway(state, [false, false], [true, true]), true);
+  assert.deepEqual(state.players.map((player) => player.stack), [1000, 1000]);
+  assert.deepEqual(state.ended, { seat: null });
+  assert.equal(publicState(state, "token-a").players[1].cards.some(Boolean), false);
+});
+
+test("等人入座和本次启动后没回来过的旧房间不计离线", () => {
+  const waiting = createRoom("TESTROOM", "甲", "token-a");
+  waiting.players[0].lastSeen = 0;
+  assert.equal(checkAway(waiting, [false, false], [true, false]), false);
+  const old = activeRoom();
+  old.players[1].lastSeen = 0;
+  assert.equal(checkAway(old, [true, false], [true, false]), false);
+});
+
+test("两局之间离线也会结束，保留上一局结果", () => {
+  const state = activeRoom();
+  applyAction(state, 0, "fold");
+  const { result } = state;
+  state.players[1].lastSeen = 0;
+  assert.equal(checkAway(state, [true, false], [true, true]), true);
+  assert.equal(state.result, result);
+  assert.deepEqual(state.players.map((player) => player.stack), [995, 1005]);
+});
+
+test("可以下注非整十的金额", () => {
+  const state = activeRoom();
+  applyAction(state, 0, "raise", 73);
+  assert.equal(state.currentBet, 73);
 });

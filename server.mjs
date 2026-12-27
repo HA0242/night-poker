@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 import { randomInt, randomUUID } from "node:crypto";
 import {
   applyAction,
+  checkAway,
   cleanTurnSeconds,
   createRoom,
   extendTime,
@@ -111,12 +112,17 @@ function openStream(request, response, code, state, token) {
 }
 
 const lastConnections = new Map();
+const seenSeats = new Map(); // code -> [boolean, boolean]，本次启动后来过的座位
 setInterval(() => {
   for (const [code, state] of rooms) {
     const connected = connections(code, state);
-    if (state.deadline === null && !connected.some(Boolean) && !lastConnections.has(code)) continue;
+    if (state.deadline === null && !connected.some(Boolean) && !lastConnections.has(code)
+      && !seenSeats.has(code)) continue;
     try {
-      const changed = tickRoom(state, connected);
+      const seen = (seenSeats.get(code) ?? [false, false]).map((value, seat) => value || connected[seat]);
+      const changed = checkAway(state, connected, seen) || tickRoom(state, connected);
+      if (state.ended || !state.players[1] || !seen.some(Boolean)) seenSeats.delete(code);
+      else seenSeats.set(code, seen);
       if (changed) persistRooms();
       const key = connected.join();
       if (changed || lastConnections.get(code) !== key) broadcast(code, state);
@@ -292,6 +298,6 @@ const server = createServer(async (request, response) => {
 });
 
 server.listen(PORT, HOST, () => {
-  console.log(`夜牌轻量版已启动：http://localhost:${PORT}`);
+  console.log(`德州扑克双人版已启动：http://localhost:${PORT}`);
   console.log(`当前内存占用：${Math.round(process.memoryUsage().rss / 1024 / 1024)} MB`);
 });

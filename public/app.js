@@ -28,6 +28,7 @@ const state = {
   drawerOpen: false,
   turnSeconds: 30,
   raiseTarget: 0,
+  raiseText: null, // 正在手动输入的金额，null 表示用的是档位或滑块
   raiseSeq: -1,
   revealFrom: 5, // 从第几张公共牌开始播放发牌动画
   dealHand: false,
@@ -235,6 +236,7 @@ function show(next, previous) {
   const newHand = previous && next.handNumber !== previous.handNumber;
   const oldLength = !previous ? 5 : newHand ? 0 : state.view?.board.length ?? 0;
   state.view = next;
+  if (next.ended && localStorage.getItem("night-poker:last") === next.code) localStorage.removeItem("night-poker:last");
   if (newHand || next.board.length > oldLength) animate(oldLength, newHand);
   const myTurn = next.turn === next.seat;
   if (myTurn && previous && (previous.turn !== next.seat || newHand)) {
@@ -393,6 +395,13 @@ function dockHtml(game) {
   if (game.phase === "runout") {
     return '<div class="dock-row"><div><h2>全下</h2><p>正在发完剩余公共牌。</p></div></div>';
   }
+  if (game.ended) {
+    const { seat } = game.ended;
+    const reason = seat === null ? "两人都离线超过 60 秒"
+      : seat === game.seat ? "你离线超过 60 秒，已站起" : `${escapeHtml(game.players[seat].name)} 离线超过 60 秒，已站起`;
+    return `<div class="dock-row"><div><h2>游戏结束</h2><p>${reason}。你的最终积分 ${signed(game.players[game.seat].netScore)}</p></div>
+      <button class="gold-button" data-do="leave">再开一桌</button></div>`;
+  }
   if (game.phase === "showdown") {
     const broke = game.players.find((player) => player.stack === 0);
     const { winner } = game.result ?? {};
@@ -407,7 +416,7 @@ function dockHtml(game) {
   if (game.turn !== game.seat) {
     const opponent = game.players[1 - game.seat];
     return `<div class="dock-row"><div><h2>等 ${escapeHtml(opponent.name)} 行动</h2>
-      <p>${opponent.connected ? "对方操作后会立刻同步。" : game.clockMs ? "对方离线，倒计时结束后自动处理。" : "对方离线，座位会保留。"}</p></div></div>`;
+      <p>${opponent.connected ? "对方操作后会立刻同步。" : "对方离线，超过 60 秒没回来就结束游戏。"}</p></div></div>`;
   }
 
   const me = game.players[game.seat];
@@ -424,8 +433,11 @@ function dockHtml(game) {
     ${canRaise ? `
       <div class="raise-row">
         ${raiseChoices(game).map(([label, value]) => `<button data-raise="${value}">${label}</button>`).join("")}
-        <input id="raise-range" type="range" min="${game.minimumRaise}" max="${game.maxRaise}" step="1" aria-label="加注金额" />
-      </div>` : ""}
+        <input id="raise-range" type="range" min="${game.minimumRaise}" max="${game.maxRaise}" step="1" aria-label="拖动选择金额" />
+        <label class="raise-input"><span>${game.currentBet ? "加注到" : "下注"}</span>
+          <input id="raise-input" type="text" inputmode="numeric" enterkeyhint="done" autocomplete="off" maxlength="7" aria-describedby="raise-problem" /></label>
+      </div>
+      <p id="raise-problem" class="raise-problem" role="status"></p>` : ""}
     <div class="actions ${canRaise ? "" : "two"}">
       ${game.toCall ? `<button class="act fold" data-act="fold" ${disabled}>弃牌</button>` : ""}
       ${game.toCall
@@ -435,21 +447,53 @@ function dockHtml(game) {
     </div>`;
 }
 
+// 手动输入的金额按原样使用，不取整；超出范围时说明原因，不替玩家改数字。
+function raiseProblem(game, text) {
+  if (!text) return "请输入金额";
+  const value = Number(text);
+  if (value < game.minimumRaise) return `最少 ${game.minimumRaise}`;
+  if (value > game.maxRaise) return `最多 ${game.maxRaise}`;
+  return "";
+}
+
+function typeRaise(text) {
+  const game = state.view;
+  if (!game) return;
+  state.raiseText = text.normalize("NFKC").replace(/\D/g, "");
+  if (!raiseProblem(game, state.raiseText)) state.raiseTarget = Number(state.raiseText);
+  syncRaise();
+}
+
 function setRaise(value) {
   const game = state.view;
   if (!game) return;
   let target = Math.round(value / 10) * 10;
   if (value >= game.maxRaise - 4) target = game.maxRaise;
-  target = Math.max(game.minimumRaise, Math.min(game.maxRaise, target));
-  state.raiseTarget = target;
+  state.raiseTarget = Math.max(game.minimumRaise, Math.min(game.maxRaise, target));
+  state.raiseText = null;
+  syncRaise();
+}
+
+// 档位、滑块、输入框和按钮共用同一个金额。
+function syncRaise() {
+  const game = state.view;
   const range = $("#raise-range");
   if (!range) return;
+  const target = state.raiseTarget;
+  const problem = state.raiseText === null ? "" : raiseProblem(game, state.raiseText);
   if (document.activeElement !== range || Number(range.value) >= game.maxRaise - 4) range.value = target;
   const span = game.maxRaise - game.minimumRaise;
   range.style.setProperty("--fill", `${span ? ((target - game.minimumRaise) / span) * 100 : 100}%`);
-  $(".act.raise").textContent = raiseLabel(game, target);
-  document.querySelectorAll("[data-raise]").forEach((button) => {
-    button.setAttribute("aria-pressed", Number(button.dataset.raise) === target);
+  const input = $("#raise-input");
+  const text = state.raiseText ?? String(target);
+  if (input.value !== text) input.value = text;
+  input.setAttribute("aria-invalid", Boolean(problem));
+  $("#raise-problem").textContent = problem;
+  const button = $(".act.raise");
+  button.textContent = problem || raiseLabel(game, target);
+  button.disabled = state.busy || Boolean(problem);
+  document.querySelectorAll("[data-raise]").forEach((choice) => {
+    choice.setAttribute("aria-pressed", !problem && Number(choice.dataset.raise) === target);
   });
 }
 
@@ -461,7 +505,7 @@ function historyRow(item) {
 }
 
 function drawerHtml(game) {
-  const between = ["waiting", "showdown"].includes(game.phase);
+  const between = !game.ended && ["waiting", "showdown"].includes(game.phase);
   const lock = !between || state.busy ? "disabled" : "";
   return `
     <header><h2>战绩与设置</h2><button class="icon-button" data-do="close" aria-label="关闭">×</button></header>
@@ -476,7 +520,7 @@ function drawerHtml(game) {
         </div>` : "")).join("")}
     </section>
     <section>
-      <h3>补充筹码 <small>${between ? "会计入累计带入，不影响积分" : "本局结束后可用"}</small></h3>
+      <h3>补充筹码 <small>${between ? "会计入累计带入，不影响积分" : game.ended ? "游戏已结束" : "本局结束后可用"}</small></h3>
       <form id="rebuy-form" class="rebuy">
         <button type="button" data-rebuy="500" ${lock}>+500</button>
         <button type="button" data-rebuy="1000" ${lock}>+1000</button>
@@ -485,7 +529,7 @@ function drawerHtml(game) {
       </form>
     </section>
     <section>
-      <h3>行动倒计时 <small>${between ? "对双方生效" : "本局结束后可改"}</small></h3>
+      <h3>行动倒计时 <small>${between ? "对双方生效" : game.ended ? "游戏已结束" : "本局结束后可改"}</small></h3>
       <div class="segmented">${TURN_CHOICES.map(([value, label]) => `
         <button data-set-time="${value}" aria-pressed="${game.turnSeconds === value}" ${lock}>${label}</button>`).join("")}</div>
       <p class="note">超时后能过牌就过牌，否则弃牌。每人有 3 次延时，每 10 局补 1 次。</p>
@@ -516,7 +560,7 @@ function renderGame() {
   const me = game.players[game.seat];
   const opponent = game.players[1 - game.seat];
   patch("#r-top", `
-    <a class="logo" href="${BASE_PATH}" aria-label="夜牌，回到首页"><svg class="pip"><use href="#s"/></svg><span>夜牌</span></a>
+    <a class="logo" href="${BASE_PATH}" aria-label="德州扑克双人版，回到首页"><svg class="pip"><use href="#s"/></svg><span>德州扑克双人版</span></a>
     ${state.online ? `<div class="scoreline"><span>你 <b class="${me.netScore < 0 ? "bad" : "good"}">${signed(me.netScore)}</b></span>
       ${opponent ? `<span>${escapeHtml(opponent.name)} <b class="${opponent.netScore < 0 ? "bad" : "good"}">${signed(opponent.netScore)}</b></span>` : ""}</div>`
     : '<div class="scoreline lost">连接断开，正在重连…</div>'}
@@ -537,10 +581,11 @@ function renderGame() {
     if (state.raiseSeq !== game.seq) {
       state.raiseSeq = game.seq;
       state.raiseTarget = game.minimumRaise;
+      state.raiseText = null;
     }
-    setRaise(state.raiseTarget);
+    syncRaise();
   }
-  document.title = game.turn === game.seat ? "● 轮到你了｜夜牌" : "夜牌｜两个人的德州扑克";
+  document.title = game.turn === game.seat ? "● 轮到你了｜德州扑克双人版" : "德州扑克双人版";
   updateClock();
 }
 
@@ -579,6 +624,7 @@ function toggleDrawer(open) {
 }
 const commands = {
   invite: copyInvite,
+  leave: () => location.assign(BASE_PATH),
   next: () => act("next"),
   extend: () => send({ op: "extend" }),
   open: () => toggleDrawer(true),
@@ -607,6 +653,13 @@ document.addEventListener("click", (event) => {
 });
 document.addEventListener("input", (event) => {
   if (event.target.id === "raise-range") setRaise(Number(event.target.value));
+  if (event.target.id === "raise-input" && !event.isComposing) typeRaise(event.target.value);
+});
+document.addEventListener("compositionend", (event) => {
+  if (event.target.id === "raise-input") typeRaise(event.target.value);
+});
+document.addEventListener("focusin", (event) => {
+  if (event.target.id === "raise-input") event.target.select();
 });
 document.addEventListener("submit", (event) => {
   event.preventDefault();
@@ -618,6 +671,8 @@ document.addEventListener("submit", (event) => {
 });
 document.addEventListener("keydown", (event) => {
   if (event.key === "Escape" && state.drawerOpen) toggleDrawer(false);
+  // 回车只收起键盘，下注仍要点按钮，避免误触。
+  if (event.key === "Enter" && event.target.id === "raise-input" && !event.isComposing) event.target.blur();
 });
 ["pointerdown", "keydown"].forEach((type) => document.addEventListener(type, Sound.unlock));
 document.addEventListener("visibilitychange", () => {

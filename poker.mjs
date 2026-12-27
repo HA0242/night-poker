@@ -16,6 +16,7 @@ const TIME_BANK_REFILL_HANDS = 10;
 const NEXT_HAND_MS = 9_000;
 const RUNOUT_CARD_MS = 1_100;
 const TIMEOUT_GRACE_MS = 400;
+export const AWAY_LIMIT_MS = 60_000; // 离线这么久就站起，游戏结束
 
 function createPlayer(name, token) {
   return {
@@ -55,6 +56,7 @@ export function migrateRoom(state) {
   state.events ??= [];
   state.seatActions ??= ["", ""];
   state.timedOut ??= false;
+  state.ended ??= null;
   state.deadline = null;
   state.clockMs = 0;
   for (const player of state.players) if (player) player.timeBank ??= MAX_TIME_BANK;
@@ -77,7 +79,9 @@ function isPlaying(state) {
 }
 
 function armClock(state, now = Date.now()) {
-  if (isPlaying(state)) {
+  if (state.ended) {
+    setClock(state, 0, now);
+  } else if (isPlaying(state)) {
     setClock(state, state.turnSeconds * 1000, now);
   } else if (
     state.phase === "showdown" && state.turnSeconds && !state.timedOut
@@ -91,7 +95,7 @@ function armClock(state, now = Date.now()) {
 
 // 由服务器定时调用。两人都离线时停表，有人回来后重新计时。返回状态是否有变化。
 export function tickRoom(state, connected, now = Date.now()) {
-  if (!state.players[1] || !state.turnSeconds) return false;
+  if (!state.players[1] || !state.turnSeconds || state.ended) return false;
   const holding = isPlaying(state)
     ? !connected.some(Boolean)
     : !connected.every(Boolean);
@@ -119,6 +123,48 @@ export function tickRoom(state, connected, now = Date.now()) {
   return true;
 }
 
+function assertOpen(state) {
+  if (state.ended) throw new Error("游戏已经结束，不能再操作");
+}
+
+// 由服务器定时调用。seen 标记本次启动后来过的座位：没回来过的旧房间不计时，避免老朋友刚打开链接就散桌。
+export function checkAway(state, connected, seen, now = Date.now()) {
+  if (!state.players[1] || state.ended) return false;
+  const gone = state.players.findIndex((player, seat) => !connected[seat] && seen[seat]
+    && now - (player.lastSeen || 0) >= AWAY_LIMIT_MS);
+  if (gone === -1) return false;
+  const other = gone === 0 ? 1 : 0;
+  const { name } = state.players[gone];
+
+  if (isPlaying(state)) {
+    if (connected[other]) {
+      // 对方还没跟的那部分先退回，只输掉已经对等投入的筹码。
+      const uncalled = Math.max(0, state.streetBets[gone] - state.streetBets[other]);
+      state.players[gone].stack += uncalled;
+      state.streetBets[gone] -= uncalled;
+      state.pot -= uncalled;
+      state.players[gone].folded = true;
+      finishByFold(state, gone);
+      state.result.detail = `${name} 离线，本局按弃牌算`;
+    } else {
+      state.players.forEach((player, seat) => { player.stack = state.startingStacks[seat]; });
+      state.pot = 0;
+      state.streetBets = [0, 0];
+      state.currentBet = 0;
+      state.phase = "showdown";
+      state.turn = null;
+      state.result = { winner: null, void: true, title: "本局作废", detail: "两人都离线，筹码已退回", pot: 0 };
+    }
+  }
+  state.ended = { seat: connected[other] ? gone : null };
+  state.lastAction = "游戏结束";
+  state.seq += 1;
+  emit(state, "leave", gone);
+  armClock(state, now);
+  state.updatedAt = now;
+  return true;
+}
+
 export function extendTime(state, seat, now = Date.now()) {
   if (!isPlaying(state) || state.turn !== seat) throw new Error("还没轮到你");
   if (state.deadline === null) throw new Error("本桌不限时，无需延时");
@@ -132,6 +178,7 @@ export function extendTime(state, seat, now = Date.now()) {
 }
 
 export function setTurnSeconds(state, seat, value) {
+  assertOpen(state);
   if (isPlaying(state)) throw new Error("只能在两局之间修改倒计时");
   if (!TURN_OPTIONS.includes(value)) throw new Error("倒计时选项必须是 0、15、30 或 60 秒");
   state.turnSeconds = value;
@@ -172,6 +219,7 @@ export function createRoom(code, name, token, turnSeconds = DEFAULT_TURN_SECONDS
     events: [],
     seatActions: ["", ""],
     timedOut: false,
+    ended: null,
     updatedAt: Date.now(),
   };
 }
@@ -183,6 +231,7 @@ export function joinPlayer(state, name, token) {
 }
 
 export function rebuy(state, seat, amount) {
+  assertOpen(state);
   if (!["waiting", "showdown"].includes(state.phase)) throw new Error("只能在两局之间补充筹码");
   const chips = Math.floor(Number(amount) || 0);
   if (chips < 10 || chips > 100000 || chips % 10 !== 0) {
@@ -501,6 +550,7 @@ function maybeAdvance(state, actor) {
 }
 
 export function applyAction(state, seat, action, amount) {
+  assertOpen(state);
   if (action === "next") {
     if (state.phase !== "showdown") throw new Error("本局还没有结束");
     return startHand(state);
@@ -578,7 +628,7 @@ export function applyAction(state, seat, action, amount) {
 export function publicState(state, token, connected = [false, false], now = Date.now()) {
   const seat = state.players[0].token === token ? 0 : state.players[1]?.token === token ? 1 : -1;
   if (seat === -1) throw new Error("玩家身份无效");
-  const revealAll = state.phase === "showdown" && !state.players.some((player) => player?.folded);
+  const revealAll = state.phase === "showdown" && !state.result?.void && !state.players.some((player) => player?.folded);
   const toCall = state.turn === seat ? Math.max(0, state.currentBet - state.streetBets[seat]) : 0;
   const other = seat === 0 ? 1 : 0;
   const canOpponentRespond = (state.players[other]?.stack ?? 0) > 0;
@@ -604,6 +654,7 @@ export function publicState(state, token, connected = [false, false], now = Date
     handNumber: state.handNumber,
     lastAction: state.lastAction,
     result: state.result,
+    ended: state.ended,
     history: state.history.slice(0, 12),
     seq: state.seq,
     events: state.events,

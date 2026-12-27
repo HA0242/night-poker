@@ -170,6 +170,10 @@ input:not([type=range]) {
 .raise-row { display: flex; align-items: center; gap: 6px; }
 .raise-row button { min-height: 38px; padding: 0 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--panel); font-size: 14px; white-space: nowrap; }
 .raise-row button[aria-pressed=true] { border-color: var(--gold); color: var(--gold); }
+.raise-input { display: flex; align-items: center; gap: 6px; flex: none; color: var(--muted); font-size: 13px; white-space: nowrap; }
+.raise-input input:not([type=range]) { width: 84px; height: 38px; padding: 0 8px; color: var(--gold); font-weight: 700; text-align: center; font-variant-numeric: tabular-nums; }
+.raise-input input[aria-invalid=true] { border-color: var(--bad); color: var(--bad); }
+.raise-problem { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 input[type=range] { flex: 1; width: 100%; min-width: 90px; height: 38px; margin: 0; background: none; appearance: none; -webkit-appearance: none; }
 input[type=range]::-webkit-slider-runnable-track { height: 8px; border-radius: 9px; background: linear-gradient(90deg, var(--gold) var(--fill, 0%), rgba(255, 255, 255, .18) 0); }
 input[type=range]::-moz-range-track { height: 8px; border-radius: 9px; background: linear-gradient(90deg, var(--gold) var(--fill, 0%), rgba(255, 255, 255, .18) 0); }
@@ -228,7 +232,8 @@ input[type=range]::-moz-range-thumb { width: 18px; height: 18px; border: 5px das
   .board { gap: 4px; }
   .raise-row { flex-wrap: wrap; }
   .raise-row button { flex: 1; padding: 0 4px; }
-  .raise-row input { flex: 1 0 100%; }
+  .raise-row button { flex: 1 0 20%; }
+  .raise-row input[type=range] { flex: 1 1 120px; }
   .dock { min-height: 206px; }
 }
 /* 高度不够时，手牌和座位并排 */
