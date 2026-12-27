@@ -3,10 +3,14 @@ import test from "node:test";
 import {
   applyAction,
   createRoom,
+  extendTime,
   joinPlayer,
+  migrateRoom,
   publicState,
   rebuy,
+  setTurnSeconds,
   startHand,
+  tickRoom,
 } from "../poker.mjs";
 
 function activeRoom() {
@@ -82,4 +86,136 @@ test("下一局轮换交盲玩家", () => {
   assert.equal(state.blindSeat, 0);
   assert.deepEqual(state.streetBets, [10, 0]);
   assert.equal(state.turn, 1);
+});
+
+function roomWithStacks(first, second) {
+  const state = createRoom("TESTROOM", "甲", "token-a");
+  joinPlayer(state, "乙", "token-b");
+  state.players[0].stack = first;
+  state.players[1].stack = second;
+  return startHand(state);
+}
+const total = (state) => state.players[0].stack + state.players[1].stack;
+
+test("盲注方交盲后已全下，庄家跟注就直接发完并结算", () => {
+  const state = roomWithStacks(1000, 10);
+  applyAction(state, 0, "call");
+  assert.equal(state.phase, "showdown");
+  assert.equal(state.board.length, 5);
+  assert.equal(state.result.runout, 5);
+  assert.equal(total(state), 1010);
+});
+
+test("对方已全下时不能再加注", () => {
+  const state = roomWithStacks(1000, 10);
+  assert.throws(() => applyAction(state, 0, "raise", 500), /全下/);
+  assert.equal(publicState(state, "token-a").maxRaise, 10);
+});
+
+test("加注上限按双方较少的筹码计算", () => {
+  const state = roomWithStacks(1000, 300);
+  applyAction(state, 0, "raise", 1000);
+  assert.equal(state.currentBet, 300);
+  applyAction(state, 1, "call");
+  assert.equal(state.phase, "showdown");
+  assert.equal(total(state), 1300);
+});
+
+test("弃牌时未被跟注的部分退回，不计入赢得的底池", () => {
+  const state = activeRoom();
+  applyAction(state, 0, "raise", 1000);
+  applyAction(state, 1, "fold");
+  assert.equal(state.result.pot, 20);
+  assert.equal(state.players[0].stack, 1010);
+  assert.equal(total(state), 2000);
+});
+
+test("超时：需要跟注时弃牌，可以过牌时过牌", () => {
+  const state = activeRoom();
+  const online = [true, true];
+  assert.equal(tickRoom(state, online, state.deadline), false);
+  tickRoom(state, online, state.deadline + 1000);
+  assert.equal(state.players[0].folded, true);
+  assert.equal(state.deadline, null, "有人超时的一局结束后不自动开下一局");
+
+  const other = activeRoom();
+  applyAction(other, 0, "call");
+  tickRoom(other, online, other.deadline + 1000);
+  assert.equal(other.phase, "flop");
+  assert.equal(other.players[1].folded, false);
+});
+
+test("两人都离线时停表，有人回来后重新计时", () => {
+  const state = activeRoom();
+  const late = state.deadline + 60_000;
+  assert.equal(tickRoom(state, [false, false], late), true);
+  assert.equal(state.deadline, null);
+  assert.equal(state.phase, "preflop");
+  tickRoom(state, [true, false], late);
+  assert.equal(state.deadline, late + 30_000);
+});
+
+test("正常结束后倒计时自动开下一局，有人没筹码时不开", () => {
+  const state = activeRoom();
+  applyAction(state, 0, "fold");
+  tickRoom(state, [true, true], state.deadline + 1000);
+  assert.equal(state.handNumber, 2);
+  state.players[1].stack = 0;
+  state.phase = "showdown";
+  state.deadline = null;
+  assert.equal(tickRoom(state, [true, true]), false);
+});
+
+test("延时增加 20 秒并消耗次数", () => {
+  const state = activeRoom();
+  const before = state.deadline;
+  extendTime(state, 0);
+  assert.equal(state.deadline, before + 20_000);
+  assert.equal(state.players[0].timeBank, 2);
+  assert.throws(() => extendTime(state, 1), /还没轮到/);
+  extendTime(state, 0);
+  extendTime(state, 0);
+  assert.throws(() => extendTime(state, 0), /次数不足/);
+});
+
+test("旧存档可以继续，且默认不限时", () => {
+  const state = activeRoom();
+  for (const key of ["turnSeconds", "seq", "events", "eventId", "seatActions", "deadline", "clockMs", "timedOut"]) delete state[key];
+  for (const player of state.players) delete player.timeBank;
+  migrateRoom(state);
+  assert.equal(tickRoom(state, [true, true], Date.now() + 1e9), false);
+  applyAction(state, 0, "call");
+  applyAction(state, 1, "fold");
+  setTurnSeconds(state, 0, 15);
+  assert.equal(publicState(state, "token-a").turnSeconds, 15);
+});
+
+test("推送内容不泄露对手底牌", () => {
+  const state = activeRoom();
+  applyAction(state, 0, "raise", 40);
+  const text = JSON.stringify(publicState(state, "token-b"));
+  for (const card of state.players[0].cards) assert.equal(text.includes(JSON.stringify(card)), false);
+  assert.equal(text.includes("token-a"), false);
+});
+
+test("随机打 3000 局，筹码守恒且不会卡住", () => {
+  for (let game = 0; game < 3000; game += 1) {
+    const stacks = [1 + Math.floor(Math.random() * 400), 1 + Math.floor(Math.random() * 400)];
+    const state = roomWithStacks(...stacks);
+    let steps = 0;
+    while (state.phase !== "showdown") {
+      assert.ok((steps += 1) < 200, "牌局没有结束");
+      const seat = state.turn;
+      assert.ok(state.players[seat].stack > 0, "没筹码的玩家不该再行动");
+      const view = publicState(state, seat ? "token-b" : "token-a");
+      const roll = Math.random();
+      if (view.maxRaise > view.currentBet && roll < 0.35) {
+        const span = view.maxRaise - view.minimumRaise;
+        applyAction(state, seat, "raise", view.minimumRaise + Math.floor(Math.random() * (span + 1)));
+      } else if (view.toCall) applyAction(state, seat, roll > 0.9 ? "fold" : "call");
+      else applyAction(state, seat, "check");
+      assert.ok(state.players.every((player) => player.stack >= 0));
+    }
+    assert.equal(total(state), stacks[0] + stacks[1]);
+  }
 });

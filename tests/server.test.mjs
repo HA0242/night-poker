@@ -72,4 +72,33 @@ test("轻量服务器可创建并加入房间", async (context) => {
   assert.equal(rebuyResponse.status, 200);
   assert.equal(rebuys.game.players[1].buyIns, 1500);
   assert.equal(rebuys.game.players[1].netScore, -10);
+
+  const url = `http://127.0.0.1:${port}/api/rooms/${created.code}`;
+  const post = (body) => fetch(url, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+
+  const denied = await fetch(`${url}/stream?token=wrong`);
+  assert.equal(denied.status, 403);
+
+  const controller = new AbortController();
+  const stream = await fetch(`${url}/stream?token=${created.token}`, { signal: controller.signal });
+  assert.match(stream.headers.get("content-type"), /event-stream/);
+  const reader = stream.body.getReader();
+  const read = async () => new TextDecoder().decode((await reader.read()).value);
+  assert.match(await read(), /"phase":"showdown"/);
+
+  const { seq } = rebuys.game;
+  assert.equal((await post({ op: "action", token: joined.token, action: "next", seq })).status, 200);
+  let pushed = "";
+  while (!pushed.includes('"handNumber":2')) pushed += await read();
+  controller.abort();
+
+  // 另一方晚一步点“下一局”不报错，也不会多开一局；其他过期操作会被拒绝。
+  const late = await post({ op: "action", token: created.token, action: "next", seq });
+  assert.equal(late.status, 200);
+  assert.equal((await late.json()).game.handNumber, 2);
+  assert.equal((await post({ op: "action", token: joined.token, action: "fold", seq })).status, 409);
 });
