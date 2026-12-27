@@ -7,16 +7,21 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { extname, join } from "node:path";
+import { extname, join, sep } from "node:path";
 import { fileURLToPath } from "node:url";
-import { randomUUID } from "node:crypto";
+import { randomInt, randomUUID } from "node:crypto";
 import {
   applyAction,
+  cleanTurnSeconds,
   createRoom,
+  extendTime,
   joinPlayer,
+  migrateRoom,
   publicState,
   rebuy,
+  setTurnSeconds,
   startHand,
+  tickRoom,
 } from "./poker.mjs";
 
 const ROOT = fileURLToPath(new URL(".", import.meta.url));
@@ -26,7 +31,10 @@ const DATA_FILE = join(DATA_DIR, "rooms.json");
 const PORT = Number(process.env.PORT || 3210);
 const HOST = process.env.HOST || "0.0.0.0";
 const MAX_BODY_BYTES = 16 * 1024;
-const ROOM_TTL_MS = 1000 * 60 * 60 * 24 * 90;
+const DAY_MS = 1000 * 60 * 60 * 24;
+const EMPTY_ROOM_TTL_MS = DAY_MS * 90;
+const PLAYED_ROOM_TTL_MS = DAY_MS * 730;
+const POLL_ONLINE_MS = 6000;
 
 mkdirSync(DATA_DIR, { recursive: true });
 
@@ -34,11 +42,20 @@ function loadRooms() {
   if (!existsSync(DATA_FILE)) return new Map();
   try {
     const parsed = JSON.parse(readFileSync(DATA_FILE, "utf8"));
-    const cutoff = Date.now() - ROOM_TTL_MS;
+    const now = Date.now();
     return new Map(
-      Object.entries(parsed).filter(([, state]) => (state.updatedAt || 0) >= cutoff),
+      Object.entries(parsed)
+        .filter(([, state]) => {
+          const ttl = state.handNumber > 0 ? PLAYED_ROOM_TTL_MS : EMPTY_ROOM_TTL_MS;
+          return now - (state.updatedAt || 0) < ttl;
+        })
+        .map(([code, state]) => [code, migrateRoom(state)]),
     );
-  } catch {
+  } catch (error) {
+    // 存档读不出来时先留底，避免下一次保存把它覆盖掉。
+    const backup = `${DATA_FILE}.broken-${Date.now()}`;
+    renameSync(DATA_FILE, backup);
+    console.error(`存档读取失败，已另存为 ${backup}：${error.message}`);
     return new Map();
   }
 }
@@ -50,6 +67,70 @@ function persistRooms() {
   writeFileSync(temporary, JSON.stringify(Object.fromEntries(rooms)), "utf8");
   renameSync(temporary, DATA_FILE);
 }
+
+// ---------- 实时推送 ----------
+const streams = new Map(); // code -> Set<{ response, token, seat }>
+
+function seatOf(state, token) {
+  return token ? state.players.findIndex((player) => player?.token === token) : -1;
+}
+
+function connections(code, state) {
+  const online = [...(streams.get(code) ?? [])].map((stream) => stream.seat);
+  return state.players.map((player, seat) => Boolean(player)
+    && (online.includes(seat) || Date.now() - (player.lastSeen || 0) < POLL_ONLINE_MS));
+}
+
+function view(code, state, token) {
+  return publicState(state, token, connections(code, state));
+}
+
+function broadcast(code, state) {
+  for (const { response, token } of streams.get(code) ?? []) {
+    response.write(`data: ${JSON.stringify(view(code, state, token))}\n\n`);
+  }
+}
+
+function openStream(request, response, code, state, token) {
+  const seat = seatOf(state, token);
+  response.writeHead(200, {
+    "content-type": "text/event-stream; charset=utf-8",
+    "cache-control": "no-store",
+    "x-accel-buffering": "no",
+  });
+  const stream = { response, token, seat };
+  if (!streams.has(code)) streams.set(code, new Set());
+  streams.get(code).add(stream);
+  response.write(`retry: 1500\ndata: ${JSON.stringify(view(code, state, token))}\n\n`);
+  request.on("close", () => {
+    const set = streams.get(code);
+    set?.delete(stream);
+    if (set && !set.size) streams.delete(code);
+    state.players[seat].lastSeen = Date.now();
+  });
+}
+
+const lastConnections = new Map();
+setInterval(() => {
+  for (const [code, state] of rooms) {
+    const connected = connections(code, state);
+    if (state.deadline === null && !connected.some(Boolean) && !lastConnections.has(code)) continue;
+    try {
+      const changed = tickRoom(state, connected);
+      if (changed) persistRooms();
+      const key = connected.join();
+      if (changed || lastConnections.get(code) !== key) broadcast(code, state);
+      if (connected.some(Boolean)) lastConnections.set(code, key);
+      else lastConnections.delete(code);
+    } catch (error) {
+      console.error(`房间 ${code} 计时出错：`, error);
+    }
+  }
+}, 250);
+
+setInterval(() => {
+  for (const set of streams.values()) for (const { response } of set) response.write(": ping\n\n");
+}, 15_000);
 
 function json(response, status, payload) {
   response.writeHead(status, {
@@ -73,7 +154,7 @@ function roomCode() {
   const alphabet = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
   return Array.from(
     { length: 8 },
-    () => alphabet[Math.floor(Math.random() * alphabet.length)],
+    () => alphabet[randomInt(alphabet.length)],
   ).join("");
 }
 
@@ -91,7 +172,7 @@ async function readBody(request) {
 
 function serveFile(response, path) {
   const filePath = path === "/" ? join(PUBLIC_DIR, "index.html") : join(PUBLIC_DIR, path.slice(1));
-  if (!filePath.startsWith(PUBLIC_DIR) || !existsSync(filePath) || !statSync(filePath).isFile()) {
+  if (!filePath.startsWith(PUBLIC_DIR + sep) || !existsSync(filePath) || !statSync(filePath).isFile()) {
     return false;
   }
   const types = {
@@ -118,6 +199,7 @@ function serveFile(response, path) {
 const server = createServer(async (request, response) => {
   try {
     const url = new URL(request.url, `http://${request.headers.host || "localhost"}`);
+    const streamMatch = url.pathname.match(/^\/api\/rooms\/([A-Z0-9]+)\/stream$/i);
     const roomMatch = url.pathname.match(/^\/api\/rooms\/([A-Z0-9]+)$/i);
 
     if (request.method === "GET" && url.pathname === "/health") {
@@ -133,9 +215,18 @@ const server = createServer(async (request, response) => {
       let code;
       do code = roomCode(); while (rooms.has(code));
       const token = randomUUID();
-      rooms.set(code, createRoom(code, cleanName(payload.name, "玩家 1"), token));
+      rooms.set(code, createRoom(code, cleanName(payload.name, "玩家 1"), token, cleanTurnSeconds(payload.turnSeconds)));
       persistRooms();
       return json(response, 201, { code, token });
+    }
+
+    if (streamMatch && request.method === "GET") {
+      const code = cleanCode(streamMatch[1]);
+      const state = rooms.get(code);
+      const token = url.searchParams.get("token") || "";
+      if (!state) return json(response, 404, { error: "房间不存在或已经过期" });
+      if (seatOf(state, token) === -1) return json(response, 403, { error: "玩家身份无效" });
+      return openStream(request, response, code, state, token);
     }
 
     if (roomMatch && request.method === "GET") {
@@ -143,9 +234,10 @@ const server = createServer(async (request, response) => {
       const state = rooms.get(code);
       if (!state) return json(response, 404, { error: "房间不存在或已经过期" });
       const token = url.searchParams.get("token") || "";
-      const player = state.players.find((candidate) => candidate?.token === token);
-      if (player) player.lastSeen = Date.now();
-      return json(response, 200, { game: publicState(state, token) });
+      const seat = seatOf(state, token);
+      if (seat === -1) return json(response, 403, { error: "玩家身份无效" });
+      state.players[seat].lastSeen = Date.now();
+      return json(response, 200, { game: view(code, state, token) });
     }
 
     if (roomMatch && request.method === "POST") {
@@ -160,27 +252,30 @@ const server = createServer(async (request, response) => {
         joinPlayer(state, cleanName(payload.name, "玩家 2"), token);
         startHand(state);
         persistRooms();
-        return json(response, 200, { token, game: publicState(state, token) });
+        broadcast(code, state);
+        return json(response, 200, { token, game: view(code, state, token) });
       }
 
-      if (payload.op === "action") {
-        const token = String(payload.token || "");
-        const seat = state.players[0].token === token ? 0 : state.players[1]?.token === token ? 1 : -1;
-        if (seat === -1) return json(response, 403, { error: "玩家身份无效" });
-        state.players[seat].lastSeen = Date.now();
-        applyAction(state, seat, payload.action, payload.amount);
+      const token = String(payload.token || "");
+      const seat = seatOf(state, token);
+      if (seat === -1) return json(response, 403, { error: "玩家身份无效" });
+      state.players[seat].lastSeen = Date.now();
+      const operations = {
+        action: () => applyAction(state, seat, payload.action, payload.amount),
+        rebuy: () => rebuy(state, seat, payload.amount),
+        extend: () => extendTime(state, seat),
+        settings: () => setTurnSeconds(state, seat, payload.turnSeconds),
+      };
+      if (Object.hasOwn(operations, payload.op)) {
+        // 客户端带上它看到的局面序号。双击、超时或两人同时点下一局时，过期的操作不会落到新局面上。
+        if (payload.op === "action" && payload.seq !== undefined && payload.seq !== state.seq) {
+          if (payload.action === "next") return json(response, 200, { game: view(code, state, token) });
+          return json(response, 409, { error: "局面已更新，请重新选择" });
+        }
+        operations[payload.op]();
         persistRooms();
-        return json(response, 200, { game: publicState(state, token) });
-      }
-
-      if (payload.op === "rebuy") {
-        const token = String(payload.token || "");
-        const seat = state.players[0].token === token ? 0 : state.players[1]?.token === token ? 1 : -1;
-        if (seat === -1) return json(response, 403, { error: "玩家身份无效" });
-        state.players[seat].lastSeen = Date.now();
-        rebuy(state, seat, payload.amount);
-        persistRooms();
-        return json(response, 200, { game: publicState(state, token) });
+        broadcast(code, state);
+        return json(response, 200, { game: view(code, state, token) });
       }
 
       return json(response, 400, { error: "无效请求" });
@@ -191,7 +286,7 @@ const server = createServer(async (request, response) => {
   } catch (error) {
     const message = error instanceof Error ? error.message : "服务器发生错误";
     const clientError = error instanceof SyntaxError
-      || /还没|不能|需要|无需|最少|不足|未知|过大|必须/.test(message);
+      || /还没|不能|只能|需要|无需|最少|不足|未知|过大|必须/.test(message);
     json(response, clientError ? 400 : 500, { error: message });
   }
 });

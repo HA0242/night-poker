@@ -1,3 +1,6 @@
 node_modules/
 .DS_Store
 data/rooms.json
+._*
+.DS_Store
+data/
