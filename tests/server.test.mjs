@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -101,4 +101,13 @@ test("轻量服务器可创建并加入房间", async (context) => {
   assert.equal(late.status, 200);
   assert.equal((await late.json()).game.handNumber, 2);
   assert.equal((await post({ op: "action", token: joined.token, action: "fold", seq })).status, 409);
+
+  // 两人都离开后房间解散，存档里也不再保留。
+  assert.deepEqual(await (await fetch(url)).json(), { open: false });
+  assert.equal((await post({ op: "leave", token: created.token })).status, 200);
+  const after = await (await fetch(`${url}?token=${joined.token}`)).json();
+  assert.equal(after.game.ended.reason, "left");
+  assert.equal((await post({ op: "leave", token: joined.token })).status, 200);
+  assert.equal((await fetch(url)).status, 404);
+  assert.equal(await readFile(join(dataDir, "rooms.json"), "utf8"), "{}");
 });

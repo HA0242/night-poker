@@ -17,10 +17,12 @@ import {
   createRoom,
   extendTime,
   joinPlayer,
+  leaveTable,
   migrateRoom,
   publicState,
   rebuy,
   setTurnSeconds,
+  shouldDissolve,
   startHand,
   tickRoom,
 } from "./poker.mjs";
@@ -32,10 +34,8 @@ const DATA_FILE = join(DATA_DIR, "rooms.json");
 const PORT = Number(process.env.PORT || 3210);
 const HOST = process.env.HOST || "0.0.0.0";
 const MAX_BODY_BYTES = 16 * 1024;
-const DAY_MS = 1000 * 60 * 60 * 24;
-const EMPTY_ROOM_TTL_MS = DAY_MS * 90;
-const PLAYED_ROOM_TTL_MS = DAY_MS * 730;
 const POLL_ONLINE_MS = 6000;
+const DISSOLVED = "房间已解散，重新开一桌吧";
 
 mkdirSync(DATA_DIR, { recursive: true });
 
@@ -43,15 +43,12 @@ function loadRooms() {
   if (!existsSync(DATA_FILE)) return new Map();
   try {
     const parsed = JSON.parse(readFileSync(DATA_FILE, "utf8"));
+    // 重启期间的断线不算离线，从现在重新计时。
     const now = Date.now();
-    return new Map(
-      Object.entries(parsed)
-        .filter(([, state]) => {
-          const ttl = state.handNumber > 0 ? PLAYED_ROOM_TTL_MS : EMPTY_ROOM_TTL_MS;
-          return now - (state.updatedAt || 0) < ttl;
-        })
-        .map(([code, state]) => [code, migrateRoom(state)]),
-    );
+    return new Map(Object.entries(parsed).map(([code, state]) => {
+      for (const player of state.players) if (player) player.lastSeen = now;
+      return [code, migrateRoom(state)];
+    }));
   } catch (error) {
     // 存档读不出来时先留底，避免下一次保存把它覆盖掉。
     const backup = `${DATA_FILE}.broken-${Date.now()}`;
@@ -112,22 +109,28 @@ function openStream(request, response, code, state, token) {
 }
 
 const lastConnections = new Map();
-const seenSeats = new Map(); // code -> [boolean, boolean]，本次启动后来过的座位
+
+function dissolve(code) {
+  rooms.delete(code);
+  lastConnections.delete(code);
+  for (const { response } of streams.get(code) ?? []) response.end();
+  streams.delete(code);
+  persistRooms();
+}
+
 setInterval(() => {
   for (const [code, state] of rooms) {
-    const connected = connections(code, state);
-    if (state.deadline === null && !connected.some(Boolean) && !lastConnections.has(code)
-      && !seenSeats.has(code)) continue;
     try {
-      const seen = (seenSeats.get(code) ?? [false, false]).map((value, seat) => value || connected[seat]);
-      const changed = checkAway(state, connected, seen) || tickRoom(state, connected);
-      if (state.ended || !state.players[1] || !seen.some(Boolean)) seenSeats.delete(code);
-      else seenSeats.set(code, seen);
+      const connected = connections(code, state);
+      const changed = checkAway(state, connected) || tickRoom(state, connected);
+      if (shouldDissolve(state, connected)) {
+        dissolve(code);
+        continue;
+      }
       if (changed) persistRooms();
       const key = connected.join();
       if (changed || lastConnections.get(code) !== key) broadcast(code, state);
-      if (connected.some(Boolean)) lastConnections.set(code, key);
-      else lastConnections.delete(code);
+      lastConnections.set(code, key);
     } catch (error) {
       console.error(`房间 ${code} 计时出错：`, error);
     }
@@ -230,7 +233,7 @@ const server = createServer(async (request, response) => {
       const code = cleanCode(streamMatch[1]);
       const state = rooms.get(code);
       const token = url.searchParams.get("token") || "";
-      if (!state) return json(response, 404, { error: "房间不存在或已经过期" });
+      if (!state) return json(response, 404, { error: DISSOLVED });
       if (seatOf(state, token) === -1) return json(response, 403, { error: "玩家身份无效" });
       return openStream(request, response, code, state, token);
     }
@@ -238,8 +241,10 @@ const server = createServer(async (request, response) => {
     if (roomMatch && request.method === "GET") {
       const code = cleanCode(roomMatch[1]);
       const state = rooms.get(code);
-      if (!state) return json(response, 404, { error: "房间不存在或已经过期" });
+      if (!state) return json(response, 404, { error: DISSOLVED });
       const token = url.searchParams.get("token") || "";
+      // 还没入座的人打开邀请链接时，先看看房间能不能进。
+      if (!token) return json(response, 200, { open: !state.players[1] });
       const seat = seatOf(state, token);
       if (seat === -1) return json(response, 403, { error: "玩家身份无效" });
       state.players[seat].lastSeen = Date.now();
@@ -249,7 +254,7 @@ const server = createServer(async (request, response) => {
     if (roomMatch && request.method === "POST") {
       const code = cleanCode(roomMatch[1]);
       const state = rooms.get(code);
-      if (!state) return json(response, 404, { error: "房间不存在或已经过期" });
+      if (!state) return json(response, 404, { error: DISSOLVED });
       const payload = await readBody(request);
 
       if (payload.op === "join") {
@@ -266,6 +271,15 @@ const server = createServer(async (request, response) => {
       const seat = seatOf(state, token);
       if (seat === -1) return json(response, 403, { error: "玩家身份无效" });
       state.players[seat].lastSeen = Date.now();
+      if (payload.op === "leave") {
+        leaveTable(state, seat);
+        if (shouldDissolve(state, connections(code, state))) dissolve(code);
+        else {
+          persistRooms();
+          broadcast(code, state);
+        }
+        return json(response, 200, { left: true });
+      }
       const operations = {
         action: () => applyAction(state, seat, payload.action, payload.amount),
         rebuy: () => rebuy(state, seat, payload.amount),

@@ -37,6 +37,7 @@ const state = {
   lastTick: 0,
   lastEvent: null,
   staging: false,
+  leaving: false,
 };
 if (state.roomCode) state.token = localStorage.getItem(`night-poker:${state.roomCode}`) || "";
 
@@ -101,26 +102,61 @@ function setOnline(online) {
   render();
 }
 
+// 房间没了或已离开：清掉本机记录，回到开桌页面。
+function forgetRoom(message = "") {
+  source?.close();
+  $("#leave-dialog").close();
+  localStorage.removeItem(`night-poker:${state.roomCode}`);
+  if (localStorage.getItem("night-poker:last") === state.roomCode) localStorage.removeItem("night-poker:last");
+  Object.assign(state, {
+    token: "", game: null, view: null, roomCode: "", error: message, drawerOpen: false, lastEvent: null, lastTick: 0, raiseSeq: -1, deadline: null,
+  });
+  document.body.classList.remove("drawer-open");
+  document.title = "德州扑克双人版";
+  history.replaceState({}, "", BASE_PATH);
+  render();
+}
+
+async function leaveRoom() {
+  if (state.busy) return;
+  state.busy = true;
+  state.leaving = true;
+  source?.close();
+  // 断网时也让玩家离开，服务器会按离线处理。
+  await api(`/${state.roomCode}`, { op: "leave", token: state.token }).catch(() => {});
+  state.busy = false;
+  forgetRoom();
+  state.leaving = false;
+}
+
+function askLeave() {
+  const { game } = state;
+  if (game.ended) return leaveRoom();
+  const waiting = game.phase === "waiting";
+  $("#leave-title").textContent = waiting ? "取消这个房间？" : "离开牌桌？";
+  $("#leave-text").textContent = waiting ? "房间会解散，发出去的邀请链接也会失效。"
+    : `${game.phase === "showdown" ? "" : "这局按弃牌算，"}游戏就此结束，积分不保留。`;
+  $("#leave-dialog").showModal();
+}
+
 // 推送断开时的备用同步。
 async function refresh() {
-  if (!state.token) return;
+  if (!state.token || state.leaving) return;
+  const { token } = state;
   try {
     const { game } = await api(`/${state.roomCode}?token=${encodeURIComponent(state.token)}`);
+    if (state.token !== token || state.leaving) return;
     setOnline(true);
     acceptGame(game);
   } catch (error) {
+    if (state.token !== token || state.leaving) return;
     if (error.status === 404 || error.status === 403) {
-      source?.close();
-      localStorage.removeItem(`night-poker:${state.roomCode}`);
-      if (localStorage.getItem("night-poker:last") === state.roomCode) localStorage.removeItem("night-poker:last");
-      Object.assign(state, { token: "", game: null, view: null, roomCode: "", error: error.message });
-      history.replaceState({}, "", BASE_PATH);
-      render();
+      forgetRoom(error.message);
     } else setOnline(false);
   }
 }
 setInterval(() => {
-  if (state.token && source?.readyState !== EventSource.OPEN) {
+  if (state.token && !state.leaving && source?.readyState !== EventSource.OPEN) {
     refresh();
     if (source?.readyState === EventSource.CLOSED) connect();
   }
@@ -171,6 +207,7 @@ async function submitName(form) {
     state.busy = false;
   } catch (error) {
     state.busy = false;
+    if (error.status === 404 || error.status === 409) return forgetRoom(error.message);
     state.error = error.message;
     render();
   }
@@ -268,11 +305,13 @@ async function stageRunout(previous, next, resultEvents) {
   frame(start);
   await wait(RUNOUT_STEP_MS);
   for (const count of [3, 4, 5].filter((value) => value > start)) {
+    if (!state.game) break;
     frame(count);
     Sound.play("street", count);
     await wait(RUNOUT_STEP_MS);
   }
   state.staging = false;
+  if (!state.game) return; // 发牌动画期间离开了
   if (state.game.handNumber === next.handNumber) playEvents(resultEvents, next.seat);
   show(state.game, next);
 }
@@ -312,7 +351,7 @@ function renderEntry() {
         ${[["♠", 14], ["♥", 13], ["♦", 12], ["♣", 11]].map(([suit, rank]) => card({ suit, rank })).join("")}
       </div>
       <h1>${joining ? "对方在等你入座" : "两个人的牌桌"}</h1>
-      <p class="lead">${joining ? `房间 ${escapeHtml(state.roomCode)}` : "开一桌，把链接发给对方。庄家小盲 5，对方大盲 10，每局轮换，积分自动记。"}</p>
+      <p class="lead">${joining ? `房间 ${escapeHtml(state.roomCode)}` : "开一桌，把链接发给对方。打完就散，积分只在这一桌里算。"}</p>
       <form class="entry-card" id="entry-form">
         <label for="name">你的昵称</label>
         <input id="name" name="name" maxlength="16" autocomplete="nickname" placeholder="例如：小王" value="${escapeHtml(localStorage.getItem("night-poker:name"))}" />
@@ -390,15 +429,15 @@ function dockHtml(game) {
   const disabled = state.busy ? "disabled" : "";
   if (game.phase === "waiting") {
     return `<div class="dock-row"><div><h2>等对方入座</h2><p>把链接发过去，对方加入后自动发牌。</p></div>
-      <button class="gold-button" data-do="invite">复制邀请链接</button></div>`;
+      <div class="dock-buttons"><button class="plain-button" data-do="leave">取消房间</button><button class="gold-button" data-do="invite">复制邀请链接</button></div></div>`;
   }
   if (game.phase === "runout") {
     return '<div class="dock-row"><div><h2>全下</h2><p>正在发完剩余公共牌。</p></div></div>';
   }
   if (game.ended) {
-    const { seat } = game.ended;
-    const reason = seat === null ? "两人都离线超过 60 秒"
-      : seat === game.seat ? "你离线超过 60 秒，已站起" : `${escapeHtml(game.players[seat].name)} 离线超过 60 秒，已站起`;
+    const { seat, reason: cause } = game.ended;
+    const who = seat === game.seat ? "你" : escapeHtml(game.players[seat]?.name);
+    const reason = seat === null ? "两人都离线太久" : cause === "left" ? `${who}离开了牌桌` : `${who}离线太久，已站起`;
     return `<div class="dock-row"><div><h2>游戏结束</h2><p>${reason}。你的最终积分 ${signed(game.players[game.seat].netScore)}</p></div>
       <button class="gold-button" data-do="leave">再开一桌</button></div>`;
   }
@@ -416,7 +455,7 @@ function dockHtml(game) {
   if (game.turn !== game.seat) {
     const opponent = game.players[1 - game.seat];
     return `<div class="dock-row"><div><h2>等 ${escapeHtml(opponent.name)} 行动</h2>
-      <p>${opponent.connected ? "对方操作后会立刻同步。" : "对方离线，超过 60 秒没回来就结束游戏。"}</p></div></div>`;
+      <p>${opponent.connected ? "对方操作后会立刻同步。" : "对方离线，太久没回来就结束游戏。"}</p></div></div>`;
   }
 
   const me = game.players[game.seat];
@@ -567,6 +606,7 @@ function renderGame() {
     <nav>
       <button class="top-button" data-do="sound" aria-pressed="${Sound.enabled}">${Sound.enabled ? "音效开" : "音效关"}</button>
       <button class="top-button" data-do="open">战绩</button>
+      <button class="top-button" data-do="leave">离开</button>
     </nav>`);
   patch("#r-opponent", seatHtml(game, 1 - game.seat));
   patch("#r-center", centerHtml(game));
@@ -624,7 +664,9 @@ function toggleDrawer(open) {
 }
 const commands = {
   invite: copyInvite,
-  leave: () => location.assign(BASE_PATH),
+  leave: askLeave,
+  leaveNow: leaveRoom,
+  stay: () => $("#leave-dialog").close(),
   next: () => act("next"),
   extend: () => send({ op: "extend" }),
   open: () => toggleDrawer(true),
@@ -683,4 +725,10 @@ render();
 if (state.token) {
   localStorage.setItem("night-poker:last", state.roomCode);
   connect();
+} else if (state.roomCode) {
+  api(`/${state.roomCode}`).then(({ open }) => {
+    if (!open) forgetRoom("这张牌桌已经坐满，自己开一桌吧");
+  }).catch((error) => {
+    if (error.status === 404) forgetRoom(error.message);
+  });
 }

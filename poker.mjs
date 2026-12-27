@@ -17,6 +17,9 @@ const NEXT_HAND_MS = 9_000;
 const RUNOUT_CARD_MS = 1_100;
 const TIMEOUT_GRACE_MS = 400;
 export const AWAY_LIMIT_MS = 60_000; // 离线这么久就站起，游戏结束
+export const HOST_GRACE_MS = 5 * 60_000; // 对方入座时房主可能还在别的 App 里发链接，多给些时间回来
+export const WAITING_LIMIT_MS = 30 * 60_000; // 没人入座且房主不在，这么久后解散
+export const ENDED_LIMIT_MS = 10 * 60_000; // 游戏结束后最多保留这么久
 
 function createPlayer(name, token) {
   return {
@@ -127,42 +130,60 @@ function assertOpen(state) {
   if (state.ended) throw new Error("游戏已经结束，不能再操作");
 }
 
-// 由服务器定时调用。seen 标记本次启动后来过的座位：没回来过的旧房间不计时，避免老朋友刚打开链接就散桌。
-export function checkAway(state, connected, seen, now = Date.now()) {
-  if (!state.players[1] || state.ended) return false;
-  const gone = state.players.findIndex((player, seat) => !connected[seat] && seen[seat]
-    && now - (player.lastSeen || 0) >= AWAY_LIMIT_MS);
-  if (gone === -1) return false;
-  const other = gone === 0 ? 1 : 0;
-  const { name } = state.players[gone];
-
-  if (isPlaying(state)) {
-    if (connected[other]) {
-      // 对方还没跟的那部分先退回，只输掉已经对等投入的筹码。
-      const uncalled = Math.max(0, state.streetBets[gone] - state.streetBets[other]);
-      state.players[gone].stack += uncalled;
-      state.streetBets[gone] -= uncalled;
-      state.pot -= uncalled;
-      state.players[gone].folded = true;
-      finishByFold(state, gone);
-      state.result.detail = `${name} 离线，本局按弃牌算`;
-    } else {
-      state.players.forEach((player, seat) => { player.stack = state.startingStacks[seat]; });
-      state.pot = 0;
-      state.streetBets = [0, 0];
-      state.currentBet = 0;
-      state.phase = "showdown";
-      state.turn = null;
-      state.result = { winner: null, void: true, title: "本局作废", detail: "两人都离线，筹码已退回", pot: 0 };
-    }
+// 有人站起，游戏结束。award 为 true 时没打完的这局归对方，否则作废退回。
+function standUp(state, seat, reason, award, now) {
+  const other = seat === 0 ? 1 : 0;
+  if (isPlaying(state) && award) {
+    // 对方还没跟的那部分先退回，只输掉已经对等投入的筹码。
+    const uncalled = Math.max(0, state.streetBets[seat] - state.streetBets[other]);
+    state.players[seat].stack += uncalled;
+    state.streetBets[seat] -= uncalled;
+    state.pot -= uncalled;
+    state.players[seat].folded = true;
+    finishByFold(state, seat);
+    state.result.detail = `${state.players[seat].name} ${reason === "left" ? "离开" : "离线"}，本局按弃牌算`;
+  } else if (isPlaying(state)) {
+    state.players.forEach((player, index) => { player.stack = state.startingStacks[index]; });
+    state.pot = 0;
+    state.streetBets = [0, 0];
+    state.currentBet = 0;
+    state.phase = "showdown";
+    state.turn = null;
+    state.result = { winner: null, void: true, title: "本局作废", detail: "两人都离线，筹码已退回", pot: 0 };
   }
-  state.ended = { seat: connected[other] ? gone : null };
+  state.ended = { seat: award ? seat : null, reason, at: now };
   state.lastAction = "游戏结束";
   state.seq += 1;
-  emit(state, "leave", gone);
+  emit(state, "leave", seat);
   armClock(state, now);
   state.updatedAt = now;
+}
+
+// 由服务器定时调用。有人离线太久就站起，返回状态是否有变化。
+export function checkAway(state, connected, now = Date.now()) {
+  if (!state.players[1] || state.ended) return false;
+  state.players.forEach((player, seat) => { if (connected[seat]) player.graceUntil = 0; });
+  const gone = state.players.findIndex((player, seat) => !connected[seat]
+    && now >= Math.max((player.lastSeen || 0) + AWAY_LIMIT_MS, player.graceUntil || 0));
+  if (gone === -1) return false;
+  standUp(state, gone, "away", connected[gone === 0 ? 1 : 0], now);
   return true;
+}
+
+// 主动离开。还没人入座时由服务器直接解散房间。
+export function leaveTable(state, seat, now = Date.now()) {
+  if (state.players[1] && !state.ended) standUp(state, seat, "left", true, now);
+  state.players[seat].left = true;
+  return state;
+}
+
+// 房间是否该解散：等人太久且房主不在、游戏结束后两人都走了，或结束太久。
+export function shouldDissolve(state, connected, now = Date.now()) {
+  const [host] = state.players;
+  if (!state.players[1]) return host.left || (!connected[0] && now - (host.lastSeen || 0) >= WAITING_LIMIT_MS);
+  if (!state.ended) return false;
+  return now - state.ended.at >= ENDED_LIMIT_MS
+    || state.players.every((player, seat) => player.left || !connected[seat]);
 }
 
 export function extendTime(state, seat, now = Date.now()) {
@@ -226,6 +247,7 @@ export function createRoom(code, name, token, turnSeconds = DEFAULT_TURN_SECONDS
 
 export function joinPlayer(state, name, token) {
   state.players[1] = createPlayer(name, token);
+  state.players[0].graceUntil = Date.now() + HOST_GRACE_MS;
   state.updatedAt = Date.now();
   return state.players[1];
 }
