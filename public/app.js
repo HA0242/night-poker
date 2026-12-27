@@ -212,7 +212,7 @@ function acceptGame(next) {
   state.lastEvent = next.events.at(-1)?.id ?? 0;
 
   const runout = previous && next.result?.runout
-    && previous.handNumber === next.handNumber && previous.phase !== "showdown";
+    && (previous.handNumber !== next.handNumber || previous.phase !== "showdown");
   if (runout) {
     playEvents(fresh.filter((event) => !["win", "tie"].includes(event.type)), next.seat);
     stageRunout(previous, next, fresh.filter((event) => ["win", "tie"].includes(event.type)));
@@ -310,7 +310,7 @@ function renderEntry() {
         ${[["♠", 14], ["♥", 13], ["♦", 12], ["♣", 11]].map(([suit, rank]) => card({ suit, rank })).join("")}
       </div>
       <h1>${joining ? "对方在等你入座" : "两个人的牌桌"}</h1>
-      <p class="lead">${joining ? `房间 ${escapeHtml(state.roomCode)}` : "开一桌，把链接发给对方。盲注 10，轮流交盲，积分自动记。"}</p>
+      <p class="lead">${joining ? `房间 ${escapeHtml(state.roomCode)}` : "开一桌，把链接发给对方。庄家小盲 5，对方大盲 10，每局轮换，积分自动记。"}</p>
       <form class="entry-card" id="entry-form">
         <label for="name">你的昵称</label>
         <input id="name" name="name" maxlength="16" autocomplete="nickname" placeholder="例如：小王" value="${escapeHtml(localStorage.getItem("night-poker:name"))}" />
@@ -343,8 +343,8 @@ function seatHtml(game, seat) {
     <div class="seat ${active ? "active" : ""} ${won ? "won" : ""} ${player.folded ? "folded" : ""}">
       <div class="seat-name">
         <b>${escapeHtml(player.name)}</b>
-        ${game.handNumber && game.button === seat ? '<span class="tag dealer" title="庄家">庄</span>' : ""}
-        ${game.handNumber && game.blindSeat === seat ? '<span class="tag">盲</span>' : ""}
+        ${game.handNumber && game.button === seat ? '<span class="tag dealer" title="庄家，交小盲">庄</span>' : ""}
+        ${game.handNumber && game.blindSeat === seat ? '<span class="tag">大盲</span>' : ""}
         ${player.connected ? "" : '<span class="tag offline">离线</span>'}
       </div>
       <div class="seat-stack"><i class="chip"></i><strong>${player.stack}</strong>${bubble ? `<em>${escapeHtml(bubble)}</em>` : ""}</div>

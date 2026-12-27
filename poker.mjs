@@ -6,7 +6,8 @@ const RANK_NAMES = {
 };
 
 const STARTING_STACK = 1000;
-const BLIND = 10;
+const SMALL_BLIND = 5; // 庄家交
+const BLIND = 10; // 大盲，非庄家交，也是最小下注额
 const DEFAULT_TURN_SECONDS = 30;
 export const TURN_OPTIONS = [0, 15, 30, 60];
 const EXTEND_MS = 20_000;
@@ -238,15 +239,32 @@ export function startHand(state) {
 
   const blindSeat = state.button === 0 ? 1 : 0;
   state.blindSeat = blindSeat;
+  const paidSmall = pay(state, state.button, SMALL_BLIND);
   const paidBlind = pay(state, blindSeat, BLIND);
-  state.currentBet = paidBlind;
+  state.currentBet = Math.max(paidSmall, paidBlind);
   state.turn = state.button;
-  state.lastAction = `第 ${state.handNumber} 局开始 · ${state.players[blindSeat].name} 交盲 ${paidBlind}`;
-  state.seatActions[blindSeat] = `盲注 ${paidBlind}`;
+  state.lastAction = `第 ${state.handNumber} 局开始 · 小盲 ${paidSmall}，大盲 ${paidBlind}`;
+  state.seatActions[state.button] = `小盲 ${paidSmall}`;
+  state.seatActions[blindSeat] = `大盲 ${paidBlind}`;
   emit(state, "hand", blindSeat, paidBlind);
+  settleShortBlind(state);
   armClock(state);
   state.updatedAt = Date.now();
   return state;
+}
+
+// 筹码不够交盲时，发牌就等于全下。对方不需要再行动的话，退回多交的部分并直接发完公共牌。
+function settleShortBlind(state) {
+  const matched = Math.min(...state.streetBets);
+  const covered = state.players.some((player, seat) => player.stack === 0 && state.streetBets[seat] === matched);
+  if (!covered) return;
+  state.players.forEach((player, seat) => {
+    const refund = state.streetBets[seat] - matched;
+    player.stack += refund;
+    state.pot -= refund;
+    state.streetBets[seat] = matched;
+  });
+  revealNextStreet(state);
 }
 
 function straightHigh(ranks) {
@@ -359,7 +377,7 @@ function finishByFold(state, foldedSeat) {
   winnerPlayer.biggestWin = Math.max(winnerPlayer.biggestWin ?? 0, winnerProfit);
   state.result = {
     winner,
-    title: pot ? `${winnerPlayer.name} 赢得 ${pot} 筹码` : `${winnerPlayer.name} 收回盲注`,
+    title: `${winnerPlayer.name} 赢得 ${pot} 筹码`,
     detail: `${foldedPlayer.name} 弃牌`,
     pot,
   };

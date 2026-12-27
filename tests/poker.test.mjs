@@ -19,12 +19,12 @@ function activeRoom() {
   return startHand(state);
 }
 
-test("盲注位交 10，但翻牌前由庄位先行动", () => {
+test("庄家交小盲 5、对方交大盲 10，翻牌前由庄家先行动", () => {
   const state = activeRoom();
   assert.equal(state.button, 0);
   assert.equal(state.blindSeat, 1);
-  assert.deepEqual(state.streetBets, [0, 10]);
-  assert.equal(state.pot, 10);
+  assert.deepEqual(state.streetBets, [5, 10]);
+  assert.equal(state.pot, 15);
   assert.equal(state.currentBet, 10);
   assert.equal(state.turn, state.button);
 });
@@ -84,7 +84,8 @@ test("下一局轮换交盲玩家", () => {
   applyAction(state, 0, "next");
   assert.equal(state.button, 1);
   assert.equal(state.blindSeat, 0);
-  assert.deepEqual(state.streetBets, [10, 0]);
+  assert.deepEqual(state.streetBets, [10, 5]);
+  assert.equal(state.players[1].stack, 1000, "庄家弃牌输掉小盲 5，对方净赢 5，再交新一局小盲");
   assert.equal(state.turn, 1);
 });
 
@@ -218,4 +219,16 @@ test("随机打 3000 局，筹码守恒且不会卡住", () => {
     }
     assert.equal(total(state), stacks[0] + stacks[1]);
   }
+});
+
+test("筹码不够交盲时直接发完公共牌，多交的盲注退回", () => {
+  for (const [button, big, matched] of [[3, 1000, 3], [5, 1000, 5], [1000, 4, 4], [2, 3, 2]]) {
+    const state = roomWithStacks(button, big);
+    assert.equal(state.phase, "showdown");
+    assert.equal(state.result.pot, matched * 2);
+    assert.equal(total(state), button + big);
+  }
+  const state = roomWithStacks(1000, 7);
+  assert.equal(state.phase, "preflop");
+  assert.equal(publicState(state, "token-a").toCall, 2);
 });

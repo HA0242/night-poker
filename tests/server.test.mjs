@@ -47,7 +47,7 @@ test("轻量服务器可创建并加入房间", async (context) => {
   assert.equal(joinedResponse.status, 200);
   assert.equal(joined.game.phase, "preflop");
   assert.equal(joined.game.players.length, 2);
-  assert.equal(joined.game.pot, 10);
+  assert.equal(joined.game.pot, 15);
 
   const callResponse = await fetch(`http://127.0.0.1:${port}/api/rooms/${created.code}`, {
     method: "POST",
